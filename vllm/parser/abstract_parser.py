@@ -69,6 +69,7 @@ class StreamState:
     """Mutable state for `Parser.parse_delta()`. One per stream."""
 
     reasoning_ended: bool = False
+    reasoning_ended_by_prompt: bool = False
     tool_call_text_started: bool = False
     prompt_reasoning_checked: bool = False
     previous_text: str = ""
@@ -794,6 +795,16 @@ class DelegatingParser(Parser):
             return input_ids
         return self._reasoning_parser.extract_content_ids(input_ids)
 
+    def _starts_reasoning(self, token_ids: list[int]) -> bool:
+        parser = self._reasoning_parser
+        if parser is None or parser.engine_based_streaming:
+            return False
+        start = parser.reasoning_start_str
+        if not start:
+            return False
+        start_ids = self.model_tokenizer.encode(start, add_special_tokens=False)
+        return token_ids[: len(start_ids)] == start_ids
+
     def _in_reasoning_phase(self, state: StreamState) -> bool:
         if self._reasoning_parser is None:
             return False
@@ -876,6 +887,7 @@ class DelegatingParser(Parser):
                 prompt_token_ids
             ):
                 state.reasoning_ended = True
+                state.reasoning_ended_by_prompt = self._reasoning_parser is not None
             else:
                 # Reasoning is still open at the end of the prompt; let the
                 # reasoning parser adjust its initial parsing state so the
@@ -883,6 +895,12 @@ class DelegatingParser(Parser):
                 self._reasoning_parser.adjust_initial_state_from_prompt(
                     prompt_token_ids
                 )
+
+        if state.reasoning_ended_by_prompt and delta_token_ids:
+            # The end marker found in the prompt may belong to an earlier turn;
+            # output that opens a new reasoning block reopens reasoning.
+            state.reasoning_ended_by_prompt = False
+            state.reasoning_ended = not self._starts_reasoning(delta_token_ids)
 
         current_text, current_token_ids = state.advance(delta_text, delta_token_ids)
         delta_message: DeltaMessage | None = None

@@ -359,6 +359,96 @@ def test_parse_delta_reasoning_only_thinking_disabled(tokenizer, request_obj):
     assert len(tool_calls) == 0
 
 
+# A multi-turn prompt whose history keeps an earlier assistant turn's
+# reasoning, and whose generation prompt does not open a new <think>.
+MULTI_TURN_PROMPT = (
+    "<|im_start|>user\nhi<|im_end|>\n"
+    "<|im_start|>assistant\n<think>old reasoning</think>Hi!<|im_end|>\n"
+    "<|im_start|>user\nagain<|im_end|>\n"
+    "<|im_start|>assistant\n"
+)
+
+
+def test_parse_delta_multi_turn_prompt_with_prior_think_end(tokenizer, request_obj):
+    """Regression test for vllm-project/vllm#73518.
+
+    A `</think>` from an earlier turn in the prompt must not stop reasoning
+    extraction for a new turn that opens with `<think>`.
+    """
+    parser = make_parser(tokenizer, reasoning=True, tool=False)
+    prompt_token_ids = tokenizer.encode(MULTI_TURN_PROMPT, add_special_tokens=False)
+
+    results = stream_text(
+        parser,
+        tokenizer,
+        "<think>new reasoning</think> final answer",
+        request_obj,
+        prompt_token_ids=prompt_token_ids,
+    )
+    reasoning, content, tool_calls = collect_fields(results)
+
+    assert reasoning == "new reasoning"
+    assert content == " final answer"
+    assert len(tool_calls) == 0
+
+
+def test_parse_delta_multi_turn_prompt_single_delta(tokenizer, request_obj):
+    """Same as above, with the whole output in one multi-token delta."""
+    parser = make_parser(tokenizer, reasoning=True, tool=False)
+    prompt_token_ids = tokenizer.encode(MULTI_TURN_PROMPT, add_special_tokens=False)
+    text = "<think>new reasoning</think> final answer"
+
+    result = parser.parse_delta(
+        text,
+        tokenizer.encode(text, add_special_tokens=False),
+        request_obj,
+        prompt_token_ids=prompt_token_ids,
+        finished=False,
+    )
+
+    assert result is not None
+    assert result.reasoning == "new reasoning"
+    assert result.content == " final answer"
+
+
+def test_parse_delta_multi_turn_prompt_with_tool_call(tokenizer, request_obj):
+    """Reasoning reopened by `<think>` still hands over to the tool parser."""
+    parser = make_parser(tokenizer, reasoning=True, tool=True)
+    prompt_token_ids = tokenizer.encode(MULTI_TURN_PROMPT, add_special_tokens=False)
+
+    results = stream_text(
+        parser,
+        tokenizer,
+        MODEL_OUTPUT,
+        request_obj,
+        prompt_token_ids=prompt_token_ids,
+    )
+    reasoning, content, tool_calls = collect_fields(results)
+
+    assert reasoning == "let me think about this"
+    assert "<think>" not in content and "</think>" not in content
+    assert len(tool_calls) > 0
+    assert tool_calls[0].function.name == "get_weather"
+
+
+def test_parse_delta_multi_turn_prompt_without_new_think(tokenizer, request_obj):
+    """Without a new `<think>`, a prompt-closed reasoning stays closed."""
+    parser = make_parser(tokenizer, reasoning=True, tool=False)
+    prompt_token_ids = tokenizer.encode(MULTI_TURN_PROMPT, add_special_tokens=False)
+
+    results = stream_text(
+        parser,
+        tokenizer,
+        "Just an answer.",
+        request_obj,
+        prompt_token_ids=prompt_token_ids,
+    )
+    reasoning, content, _ = collect_fields(results)
+
+    assert reasoning == ""
+    assert content == "Just an answer."
+
+
 def test_parse_delta_finished_no_flush_without_tool_call_delta(tokenizer, request_obj):
     """When finished=True but the final parse_delta produces no
     tool-call delta, unstreamed args are not flushed."""
